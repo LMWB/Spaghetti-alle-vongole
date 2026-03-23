@@ -173,6 +173,7 @@ bool sml_check_for_start_sequence(uint8_t *buffer) {
 void sml_uart_terminal_bridge_setup(void){
 	UART_IR_READ_BYTE_IRQ( &uart_IR_rx_buffer[ir_buffer_head] );
 	printf("activate UART1 in read byte mode\n");
+
 	UART_TERMINAL_READ_LINE_IRQ( uart_terminal_rx_buffer, uart_rx_buffer_size);
 	printf("activate UART2 in DMA read line mode\n");
 }
