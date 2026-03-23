@@ -1,4 +1,5 @@
 #include "sml_parser.h"
+#include <string.h>
 
 const uint8_t OBIS_TOTAL_IMPORT[] = {0x01, 0x00, 0x01, 0x08, 0x00, 0xFF};
 const uint8_t OBIS_TOTAL_EXPORT[] = {0x01, 0x00, 0x02, 0x08, 0x00, 0xFF};
@@ -54,7 +55,7 @@ void SML_UART_IRQHandler(uint8_t byte) {
 }
 
 
-
+#ifdef FPU
 /**
  * @brief Hilfsfunktion zum Berechnen von 10^x für den Scaler
  */
@@ -133,7 +134,103 @@ void SML_Parse_Buffer(uint8_t *buffer, uint16_t len, SML_Values_t *dest) {
         dest->data_valid = true;
     }
 }
+#endif
 
+#ifdef NO_FPU
+
+/**
+ * @brief Skaliert den Rohwert auf die Ziel-Einheit (Milli-Einheiten)
+ * Beispiel: 188W mit Scaler -1 -> 18.8W -> 18800mW
+ */
+static int64_t scale_to_milli(int64_t raw, int8_t scaler) {
+    // Ziel ist immer "Milli" (Faktor 1000 zum Ganzen)
+    // Neuer Exponent = scaler + 3
+    int8_t effective_scaler = scaler + 3;
+
+    if (effective_scaler == 0) return raw;
+
+    if (effective_scaler > 0) {
+        for (int i = 0; i < effective_scaler; i++) raw *= 10;
+    } else {
+        for (int i = 0; i > effective_scaler; i--) raw /= 10;
+    }
+    return raw;
+}
+
+static bool sml_get_int_value(uint8_t *buffer, uint16_t buf_len, const uint8_t *obis, int64_t *result, bool is_milli) {
+    for (uint16_t i = 0; i < (buf_len - 12); i++) {
+        if (memcmp(&buffer[i], obis, 6) == 0) {
+            uint8_t *p = &buffer[i + 6];
+
+            while (*p == 0x01 && p < (buffer + buf_len)) p++;
+
+            if ((*p & 0xF0) == 0x60) p += (*p & 0x0F); // Unit skip
+
+            int8_t scaler = 0;
+            if (*p == 0x52) {
+                scaler = (int8_t)*(p + 1);
+                p += 2;
+            }
+
+            uint8_t type = (*p >> 4) & 0x07;
+            uint8_t len = *p & 0x0F;
+            p++;
+
+            if (len <= 1) return false;
+
+            int64_t raw_value = 0;
+            for (int j = 0; j < (len - 1); j++) {
+                raw_value = (raw_value << 8) | *p++;
+            }
+
+            // Vorzeichen-Korrektur für Typ 0x05 (Signed Integer)
+            if (type == 0x05) {
+                uint8_t bits = (len - 1) * 8;
+                if (raw_value & (1ULL << (bits - 1))) {
+                    raw_value -= (1ULL << bits);
+                }
+            }
+
+            if (is_milli) {
+                *result = scale_to_milli(raw_value, scaler);
+            } else {
+                // Für Zählerstände (Wh) nutzen wir oft direkt Wh,
+                // da mWh bei 64-Bit schnell unübersichtlich wird.
+                // Wir passen den Scaler so an, dass wir bei Wh landen.
+                int8_t wh_scaler = scaler;
+                if (wh_scaler > 0) while(wh_scaler--) raw_value *= 10;
+                if (wh_scaler < 0) while(wh_scaler++) raw_value /= 10;
+                *result = raw_value;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void SML_Parse_Buffer(uint8_t *buffer, uint16_t len, SML_Values_t *dest) {
+    int64_t temp;
+
+    // Leistung in Milliwatt
+    if (sml_get_int_value(buffer, len, OBIS_CURR_POWER, &temp, true)) {
+        dest->power_mw = (int32_t)temp;
+        dest->data_valid = true;
+    }
+
+    // Zählerstände in Wh (64 Bit)
+    if (sml_get_int_value(buffer, len, OBIS_TOTAL_IMPORT, &temp, false)) {
+        dest->energy_import_wh = (uint64_t)temp;
+    }
+    if (sml_get_int_value(buffer, len, OBIS_TOTAL_EXPORT, &temp, false)) {
+        dest->energy_export_wh = (uint64_t)temp;
+    }
+
+    // Spannung in Millivolt
+    if (sml_get_int_value(buffer, len, OBIS_VOLTAGE_L1, &temp, true)) {
+        dest->voltage_mv = (uint32_t)temp;
+    }
+}
+#endif
 
 void sml_parser_demo(void) {
 
@@ -146,7 +243,12 @@ void sml_parser_demo(void) {
 
 		if (myMeterData.data_valid) {
 			// Jetzt kannst du die Daten nutzen!
-			if (myMeterData.current_power_w < 0) {
+
+//			if (myMeterData.current_power_w < 0) {
+//				// Balkonkraftwerk produziert Überschuss!
+//			}
+
+			if (myMeterData.power_mw < 0) {
 				// Balkonkraftwerk produziert Überschuss!
 			}
 		}
